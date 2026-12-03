@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,4 +62,94 @@ jobs:
           name: security-risk-report
           path: risk-report.json
           retention-days: 30
+
+  deploy:
+    needs: validate
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - name: Check out source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Validate deployment configuration
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+          ECR_REPOSITORY_URL: ${{ secrets.ECR_REPOSITORY_URL }}
+          SUPABASE_PROJECT_URL: ${{ secrets.SUPABASE_PROJECT_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION EC2_INSTANCE_ID ECR_REPOSITORY_URL SUPABASE_PROJECT_URL SUPABASE_PUBLISHABLE_KEY; do
+            if [[ -z "${!name}" ]]; then echo "Missing GitHub secret: $name" >&2; exit 1; fi
+          done
+          [[ "$AWS_REGION" == "us-east-1" ]] || { echo "AWS_REGION must be us-east-1 for this deployment." >&2; exit 1; }
+          [[ "$ECR_REPOSITORY_URL" == *.dkr.ecr.us-east-1.amazonaws.com/* ]] || { echo "ECR_REPOSITORY_URL must identify a repository in us-east-1." >&2; exit 1; }
+          [[ "$SUPABASE_PROJECT_URL" == https://*.supabase.co ]] || { echo "SUPABASE_PROJECT_URL must be the HTTPS project URL." >&2; exit 1; }
+          [[ "$SUPABASE_PUBLISHABLE_KEY" == sb_publishable_* ]] || { echo "SUPABASE_PUBLISHABLE_KEY must be the publishable key, not a secret/service-role key." >&2; exit 1; }
+
+      - name: Configure AWS credentials
+        run: aws sts get-caller-identity >/dev/null
+
+      - name: Log in to Amazon ECR
+        env:
+          ECR_REPOSITORY_URL: ${{ secrets.ECR_REPOSITORY_URL }}
+        run: aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${ECR_REPOSITORY_URL%%/*}"
+
+      - name: Build and push image
+        env:
+          ECR_REPOSITORY_URL: ${{ secrets.ECR_REPOSITORY_URL }}
+          SUPABASE_PROJECT_URL: ${{ secrets.SUPABASE_PROJECT_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          IMAGE="$ECR_REPOSITORY_URL:${GITHUB_SHA}"
+          docker build \
+            --build-arg NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_PROJECT_URL" \
+            --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY" \
+            --tag "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy image through AWS Systems Manager
+        env:
+          EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+          ECR_REPOSITORY_URL: ${{ secrets.ECR_REPOSITORY_URL }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          image = f'{os.environ["ECR_REPOSITORY_URL"]}:{os.environ["GITHUB_SHA"]}'
+          region = os.environ["AWS_DEFAULT_REGION"]
+          registry = os.environ["ECR_REPOSITORY_URL"].split("/", 1)[0]
+          commands = [
+              "set -eu",
+              "test -f /opt/vaultline/.env || { echo 'Missing /opt/vaultline/.env on EC2' >&2; exit 1; }",
+              f"aws ecr get-login-password --region {region} | docker login --username AWS --password-stdin {registry}",
+              f"docker pull {image}",
+              "docker rm -f vaultline || true",
+              f"docker run -d --name vaultline --restart unless-stopped --env-file /opt/vaultline/.env -p 3000:3000 {image}",
+              "for attempt in $(seq 1 30); do if curl --fail --silent http://127.0.0.1:3000/ >/dev/null; then exit 0; fi; sleep 2; done",
+              "docker logs --tail 100 vaultline >&2 || true",
+              "exit 1",
+          ]
+          with open("ssm-parameters.json", "w", encoding="utf-8") as stream:
+              json.dump({"commands": commands}, stream)
+          PY
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy Vaultline ${GITHUB_SHA}" \
+            --parameters file://ssm-parameters.json \
+            --query 'Command.CommandId' --output text)
+          aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" || true
+          STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --query Status --output text)
+          if [[ "$STATUS" != "Success" ]]; then
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" --query StandardErrorContent --output text >&2
+            exit 1
+          fi
 # Deployment is handled by Vercel. GitHub Pages cannot run server-side auth.
