@@ -7,6 +7,10 @@
 > describe the preceding authentication-only review; older test counts, missing
 > vault statements and fail-closed Redis policy are historical.
 >
+
+
+
+
 > **Superseded WSES formula (2026-11-29):** The formula and 1/3/5 scoring in
 > section 7 are preserved as historical evidence only. The current canonical
 > weighted 0–100 model, bands and machine-readable register are defined in
